@@ -4,3 +4,4 @@ logs/
 *.session
 *.session-journal
 __pycache__/
+accounts.json
