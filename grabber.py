@@ -43,16 +43,24 @@ ADMIN_CHAT_ID = get_int_env("ADMIN_CHAT_ID")             # Твой Telegram ID
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
-GEMINI_FALLBACK_MODELS = [GEMINI_MODEL, "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+GEMINI_FALLBACK_MODELS = [GEMINI_MODEL, "gemini-2.5-flash", "gemini-2.0-flash"]
 
 TZ_NAME = os.getenv("BOT_TZ", "Asia/Yekaterinburg").strip() or "Asia/Yekaterinburg"
 TZ = ZoneInfo(TZ_NAME)
 
 WAVE_SLOTS = ["09:00", "11:00", "13:00", "15:00"]
 WARMUP_BEFORE_MIN = 2      # Прогрев в XX:58
-PRE_START_SEC = 3          # Старт быстрого рефреша в XX:59:57
-HUNT_DURATION_SEC = 150    # Охота до XX:02:30
+PRE_START_SEC = 1          # Старт турбо-рефреша в XX:59:59
+TURBO_UNTIL_SEC = 28       # Турбо-режим до XX:00:28, дальше спокойный режим
+HUNT_DURATION_SEC = 150    # Общая охота до XX:02:30
 COOLDOWN_HOURS = get_int_env("COOLDOWN_HOURS", 48)
+WITHDRAW_MIN_RUB = 150.0
+
+# Задержки (сек)
+TURBO_BETWEEN_CLICKS = (0.06, 0.13)   # Между "Назад в меню" и "Приступить" в турбо
+TURBO_POLL_DELAY = (0.18, 0.30)       # Пауза между обновлениями в турбо
+SAFE_BETWEEN_CLICKS = (0.20, 0.35)    # После XX:00:28 (защита от FloodWait)
+SAFE_POLL_DELAY = (0.55, 0.90)        # После XX:00:28 (защита от FloodWait)
 
 CITIES = [
     "Пермь", "Москва", "Санкт-Петербург", "Казань", "Екатеринбург",
@@ -61,53 +69,25 @@ CITIES = [
 ]
 
 FAIL_PHRASES = (
-    "выбор данной платформы невозможен",
-    "занял слишком много времени",
-    "слишком много времени",
-    "выберите другую платформу",
-    "выбери другую платформу",
-    "больше не доступно",
-    "больше недоступно",
-    "не доступно",
-    "недоступно",
     "нет доступных заданий",
     "заданий нет",
     "задания закончились",
     "уже разобрали",
     "уже занято",
+    "недоступно",
     "недавно выполняли",
     "попробуйте позже",
     "попробуйте чуть позже",
     "вы уже выполняете",
     "активное задание",
-    "задание отменено",
-    "время вышло",
-)
-
-REAL_TASK_MARKERS = (
-    "этап 1",
-    "этап 2",
-    "найди компанию",
-    "название:",
-    "адрес:",
-    "поставь 5",
-    "сделай скриншот",
-    "о чем писать отзыв",
-    "перепиши отзыв",
 )
 
 ACCEPT_PHRASES = (
     "спасибо за выполнение",
     "отзыв проверим",
-    "проверим в течение",
     "оплата после публикации",
     "отправлено на проверку",
     "принято на проверку",
-    "на проверке",
-    "будет начислен",
-    "задание выполнено",
-    "отзыв принят",
-    "ждите проверку",
 )
 
 CONFIRM_BTN_WORDS = ("начать", "принять", "взять задание", "подтверд")
@@ -145,7 +125,6 @@ login_flow: dict | None = None
 accounts_lock = asyncio.Lock()
 schedule_lock = asyncio.Lock()
 queue_lock = asyncio.Lock()
-gemini_sem = asyncio.Semaphore(1)
 
 schedule_data: dict[str, dict[str, int]] = {}
 executed_slots: set[tuple[str, str]] = set()
@@ -164,7 +143,6 @@ class TaskItem:
     stage1_text: str
     stage2_text: str
     ai_review: str = ""
-    ai_error: str = ""
 
 
 task_queue: list[TaskItem] = []
@@ -250,12 +228,7 @@ def is_platforms_msg(msg) -> bool:
     if not msg:
         return False
     low = (msg.raw_text or "").lower()
-    return (
-        "доступные платформы" in low
-        or "выбери платформу" in low
-        or "выберите другую платформу" in low
-        or "выбери другую платформу" in low
-    )
+    return "доступные платформы" in low or "выбери платформу" in low
 
 
 def is_city_prompt(msg) -> bool:
@@ -270,11 +243,6 @@ def looks_like_fail(text: str) -> bool:
     return any(p in low for p in FAIL_PHRASES)
 
 
-def looks_like_real_task(text: str) -> bool:
-    low = (text or "").lower()
-    return any(m in low for m in REAL_TASK_MARKERS)
-
-
 def looks_like_accepted(text: str) -> bool:
     low = (text or "").lower()
     return any(p in low for p in ACCEPT_PHRASES)
@@ -285,14 +253,19 @@ def parse_gender(text: str) -> str:
     return m.group(1).strip() if m else "Мужской"
 
 
+def parse_company_name(text: str) -> str:
+    m = re.search(r"название\s*:\s*([^\n]+)", text or "", flags=re.IGNORECASE)
+    return m.group(1).strip() if m else "Компания Zoon"
+
+
 def main_keyboard() -> dict:
     pause_btn = "▶️ Продолжить" if is_paused else "⏸ Пауза"
     return {
         "keyboard": [
             [{"text": "📅 План"}, {"text": "🌙 Свободные на завтра"}],
-            [{"text": "📋 Текущее задание"}, {"text": "👥 Аккаунты"}],
-            [{"text": "➕ Добавить аккаунт"}, {"text": "ℹ️ Статус"}],
-            [{"text": "📄 Лог"}, {"text": pause_btn}],
+            [{"text": "📋 Текущее задание"}, {"text": "💰 Проверка и балансы"}],
+            [{"text": "➕ Добавить аккаунт"}, {"text": "👥 Аккаунты"}],
+            [{"text": "ℹ️ Статус"}, {"text": "📄 Лог"}, {"text": pause_btn}],
         ],
         "resize_keyboard": True,
     }
@@ -307,15 +280,6 @@ def task_inline_keyboard(task: TaskItem) -> dict:
         {"text": "❌ Снять задачу", "callback_data": f"drop:{task.task_id}"},
     ])
     return {"inline_keyboard": rows}
-
-
-def manual_confirm_keyboard(task: TaskItem) -> dict:
-    return {
-        "inline_keyboard": [
-            [{"text": "✅ Всё ок, засчитать как сданное", "callback_data": f"markdone:{task.task_id}"}],
-            [{"text": "❌ Снять задачу без КД", "callback_data": f"drop:{task.task_id}"}],
-        ]
-    }
 
 
 async def notify_admin(text: str, reply_markup: dict | None = None, parse_mode: str | None = None):
@@ -402,10 +366,9 @@ async def download_tg_file(file_id: str) -> bytes | None:
     return None
 
 
-async def generate_review_gemini(gender: str, stage1_text: str, stage2_text: str, extra_hint: str = "") -> tuple[str, str]:
-    """Возвращает (готовый_отзыв, текст_ошибки_если_пусто)."""
+async def generate_review_gemini(gender: str, stage1_text: str, stage2_text: str, extra_hint: str = "") -> str:
     if not GEMINI_API_KEY:
-        return "", "GEMINI_API_KEY не задан в переменных BotHost"
+        return ""
 
     prompt = (
         "Ты пишешь короткий, естественный положительный отзыв от реального клиента на сайт Zoon.\n"
@@ -422,78 +385,37 @@ async def generate_review_gemini(gender: str, stage1_text: str, stage2_text: str
     if extra_hint:
         prompt += f"\nДоп. пожелание: {extra_hint}\n"
 
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.95, "maxOutputTokens": 400},
+    }
+
     seen, models = set(), []
     for m in GEMINI_FALLBACK_MODELS:
         if m and m not in seen:
             seen.add(m)
             models.append(m)
 
-    last_err = "неизвестная ошибка"
-
-    async with gemini_sem:
-        async with aiohttp.ClientSession() as session:
-            for model in models:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
-                gen_cfg = {"temperature": 0.95, "maxOutputTokens": 1200}
-                if "2.5" in model:
-                    gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
-
-                payload = {
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": gen_cfg,
-                }
-
-                for attempt in range(2):
-                    try:
-                        async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=30)) as resp:
-                            if resp.status == 400 and "thinkingConfig" in payload["generationConfig"]:
-                                payload["generationConfig"].pop("thinkingConfig", None)
-                                continue
-                            if resp.status in (429, 503):
-                                err_txt = await resp.text()
-                                last_err = f"{model}: HTTP {resp.status} (лимит/перегрузка)"
-                                write_log(f"Gemini {last_err}: {err_txt[:180]}")
-                                if attempt == 0:
-                                    await asyncio.sleep(2.5)
-                                    continue
-                                break
-                            if resp.status != 200:
-                                err_txt = await resp.text()
-                                msg_short = err_txt
-                                try:
-                                    msg_short = (json.loads(err_txt).get("error") or {}).get("message", err_txt)
-                                except Exception:
-                                    pass
-                                last_err = f"{model}: HTTP {resp.status} — {msg_short[:140]}"
-                                write_log(f"Gemini {last_err}")
-                                break
-
-                            data = await resp.json()
-                            cands = data.get("candidates") or []
-                            if not cands:
-                                last_err = f"{model}: пустой ответ ({data.get('promptFeedback', 'no candidates')})"
-                                write_log(f"Gemini {last_err}")
-                                break
-                            parts = ((cands[0].get("content") or {}).get("parts")) or []
-                            text = "".join(
-                                p.get("text", "") for p in parts if not p.get("thought")
-                            ).strip().strip("«»\"'` ")
-                            if text:
-                                await asyncio.sleep(0.8)
-                                return text, ""
-                            finish = cands[0].get("finishReason", "UNKNOWN")
-                            last_err = f"{model}: текст пустой (finishReason={finish})"
-                            write_log(f"Gemini {last_err}")
-                            break
-                    except Exception as e:
-                        last_err = f"{model}: {e}"
-                        write_log(f"Ошибка Gemini ({model}): {e}")
-                        if attempt == 0:
-                            await asyncio.sleep(1.5)
-                            continue
-                        break
-
-    return "", last_err
+    async with aiohttp.ClientSession() as session:
+        for model in models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
+            try:
+                async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=25)) as resp:
+                    if resp.status != 200:
+                        err_txt = await resp.text()
+                        write_log(f"Gemini ({model}) HTTP {resp.status}: {err_txt[:180]}")
+                        continue
+                    data = await resp.json()
+                    cands = data.get("candidates") or []
+                    if not cands:
+                        continue
+                    parts = ((cands[0].get("content") or {}).get("parts")) or []
+                    text = "".join(p.get("text", "") for p in parts).strip().strip("«»\"'` ")
+                    if text:
+                        return text
+            except Exception as e:
+                write_log(f"Ошибка Gemini ({model}): {e}")
+    return ""
 
 
 async def load_json_file(path: str, default):
@@ -565,15 +487,21 @@ class AccountWorker:
         self.cooldown_zoon: str | None = cfg.get("cooldown_zoon")
         self.cooldown_zoon_ready: str | None = cfg.get("cooldown_zoon_ready")
         self.last_grab_date: str | None = cfg.get("last_grab_date")
+        self.balance_rub: float = float(cfg.get("balance_rub", 0.0))
+        self.balance_sc: int = int(cfg.get("balance_sc", 0))
+        self.pending_reviews: list[dict] = list(cfg.get("pending_reviews", []))
 
         self.client: TelegramClient | None = None
         self.bot_entity_id: int | None = None
         self.authorized = False
         self.inbox: asyncio.Queue = asyncio.Queue()
         self.last_msg = None
+        self.back_btn_text: str = "Назад в меню"
+        self.start_btn_text: str = "Приступить к заданию"
         self.in_queue: bool = False
         self.flood_until: float = 0.0
         self.attempts_today: int = 0
+        self.busy_until: float = 0.0
         self._busy_count: int = 0
         self._handler_registered = False
 
@@ -589,7 +517,28 @@ class AccountWorker:
             "cooldown_zoon": self.cooldown_zoon,
             "cooldown_zoon_ready": self.cooldown_zoon_ready,
             "last_grab_date": self.last_grab_date,
+            "balance_rub": self.balance_rub,
+            "balance_sc": self.balance_sc,
+            "pending_reviews": self.pending_reviews,
         }
+
+    def _cache_nav_buttons(self, msg):
+        for btn_text in extract_buttons(msg):
+            low = btn_text.lower()
+            if "назад в меню" in low:
+                self.back_btn_text = btn_text
+            elif "приступить к заданию" in low:
+                self.start_btn_text = btn_text
+
+    def begin_busy(self):
+        self._busy_count += 1
+
+    def end_busy(self, grace_sec: float = 4.0):
+        self._busy_count = max(0, self._busy_count - 1)
+        self.busy_until = max(self.busy_until, time.monotonic() + grace_sec)
+
+    def is_busy(self) -> bool:
+        return self._busy_count > 0 or time.monotonic() < self.busy_until
 
     def _cd_ok_at(self, iso_until: str | None, ref_dt: datetime.datetime) -> bool:
         if not iso_until:
@@ -648,10 +597,6 @@ class AccountWorker:
         except Exception:
             return False
 
-    async def ensure_connected(self):
-        if self.client and not self.client.is_connected():
-            await self.client.connect()
-
     async def attach_client(self, client: TelegramClient):
         self.client = client
         peer = normalize_target(TARGET_BOT)
@@ -664,12 +609,19 @@ class AccountWorker:
         if not self._handler_registered:
             @self.client.on(events.NewMessage(from_users=self.bot_entity_id))
             async def on_new(event):
-                if self._busy_count > 0:
+                if self.is_busy():
                     await self.inbox.put(("new", event.message))
+                else:
+                    txt = (event.message.raw_text or "").strip()
+                    if txt:
+                        write_log(f"[{self.label}] ФОНОВОЕ от @jobseo_bot: {txt.replace(chr(10), ' | ')[:400]}")
+                        asyncio.create_task(notify_admin(
+                            f"📩 Уведомление от @jobseo_bot на {self.label} ({self.tg_name}):\n\n{txt[:1500]}"
+                        ))
 
             @self.client.on(events.MessageEdited(from_users=self.bot_entity_id))
             async def on_edit(event):
-                if self._busy_count > 0:
+                if self.is_busy():
                     await self.inbox.put(("edit", event.message))
 
             self._handler_registered = True
@@ -688,7 +640,6 @@ class AccountWorker:
         if not self.client or not self.bot_entity_id:
             return False
         try:
-            await self.ensure_connected()
             await self.client.send_message(self.bot_entity_id, text)
             return True
         except FloodWaitError as e:
@@ -704,14 +655,13 @@ class AccountWorker:
     async def send_screenshot(self, photo_bytes: bytes) -> tuple[bool, str]:
         if not self.client or not self.bot_entity_id:
             return False, "Аккаунт не подключён."
-        self._busy_count += 1
+        self.begin_busy()
         try:
-            await self.ensure_connected()
             self._drain_inbox()
             bio = io.BytesIO(photo_bytes)
             bio.name = "screenshot.jpg"
             try:
-                sent_msg = await self.client.send_file(self.bot_entity_id, bio, force_document=False)
+                await self.client.send_file(self.bot_entity_id, bio, force_document=False)
             except FloodWaitError as e:
                 wait_sec = int(e.seconds) + 2
                 self.flood_until = time.monotonic() + wait_sec
@@ -719,60 +669,17 @@ class AccountWorker:
             except Exception as e:
                 return False, f"Ошибка отправки скриншота: {e}"
 
-            sent_id = getattr(sent_msg, "id", 0) or 0
-            collected: dict[int, str] = {}
-            deadline = time.monotonic() + 20.0
-            first_seen_at: float | None = None
-
-            while time.monotonic() < deadline:
-                # 1. Забираем всё, что пришло по push-событиям
-                while not self.inbox.empty():
-                    try:
-                        _, m = self.inbox.get_nowait()
-                        if (getattr(m, "id", 0) or 0) > sent_id and not getattr(m, "out", False):
-                            txt = (m.raw_text or "").strip()
-                            if txt:
-                                collected[m.id] = txt
-                                if first_seen_at is None:
-                                    first_seen_at = time.monotonic()
-                    except asyncio.QueueEmpty:
-                        break
-
-                # 2. Прямая проверка истории чата (страховка, если push-обновление Telethon уснуло)
-                try:
-                    recent = await self.client.get_messages(self.bot_entity_id, min_id=sent_id, limit=6)
-                    for m in recent:
-                        if not getattr(m, "out", False):
-                            txt = (m.raw_text or "").strip()
-                            if txt and m.id not in collected:
-                                collected[m.id] = txt
-                                if first_seen_at is None:
-                                    first_seen_at = time.monotonic()
-                except Exception as e:
-                    write_log(f"[{self.label}] Ошибка чтения ответа на скриншот: {e}")
-
-                if collected:
-                    joined_now = "\n\n".join(collected[k] for k in sorted(collected))
-                    if looks_like_accepted(joined_now):
-                        write_log(f"[{self.label}] Скриншот принят: {joined_now.replace(chr(10), ' | ')[:350]}")
-                        return True, joined_now
-                    if first_seen_at is not None and (time.monotonic() - first_seen_at) >= 2.0:
-                        write_log(f"[{self.label}] Ответ после скриншота: {joined_now.replace(chr(10), ' | ')[:350]}")
-                        return False, joined_now
-
-                await asyncio.sleep(1.2)
-
-            if collected:
-                joined_now = "\n\n".join(collected[k] for k in sorted(collected))
-                write_log(f"[{self.label}] Итог после скриншота: {joined_now.replace(chr(10), ' | ')[:350]}")
-                return looks_like_accepted(joined_now), joined_now
-
-            return False, "Бот не ответил на скриншот в течение 20 сек. Проверь чат вручную."
+            resp_msgs = await self.collect_responses(first_timeout=8.0, quiet_after=1.2, max_total=10.0)
+            texts = [(m.raw_text or "").strip() for _, m in resp_msgs if (m.raw_text or "").strip()]
+            joined = "\n\n".join(texts)
+            write_log(f"[{self.label}] Ответ после скриншота: {joined.replace(chr(10), ' | ')[:350]}")
+            if not joined:
+                return False, "Бот не ответил на скриншот в течение 8 сек. Проверь чат вручную или отправь ещё раз."
+            return looks_like_accepted(joined), joined
         finally:
-            self._busy_count = max(0, self._busy_count - 1)
+            self.end_busy(grace_sec=5.0)
 
     async def click_or_send(self, msg, btn_text: str) -> bool:
-        await self.ensure_connected()
         if msg and getattr(msg, "buttons", None):
             target = btn_text.lower()
             for r_idx, row in enumerate(msg.buttons):
@@ -794,7 +701,7 @@ class AccountWorker:
                         return await self._send_text(btn.text)
         return await self._send_text(btn_text)
 
-    async def send_and_wait(self, text: str, markers: tuple[str, ...], timeout: float = 5.5):
+    async def send_and_wait(self, text: str, markers: tuple[str, ...], timeout: float = 4.0):
         self._drain_inbox()
         if not await self._send_text(text):
             return None
@@ -807,18 +714,20 @@ class AccountWorker:
                 _, msg = await asyncio.wait_for(self.inbox.get(), timeout=rem)
             except asyncio.TimeoutError:
                 return None
+            self.last_msg = msg
+            self._cache_nav_buttons(msg)
             low = (msg.raw_text or "").lower()
             if any(m in low for m in markers):
-                self.last_msg = msg
                 return msg
 
     async def collect_responses(
         self,
-        first_timeout: float = 6.0,
-        quiet_after: float = 1.2,
-        max_total: float = 7.0,
-        stop_on_confirm_or_fail: bool = False,
+        first_timeout: float = 5.0,
+        quiet_after: float = 0.6,
+        max_total: float = 6.0,
+        stop_check=None,
     ):
+        """Собирает ответы бота и мгновенно выходит, как только сработал stop_check (0 мс лишнего ожидания)."""
         msgs = []
         end_total = time.monotonic() + max_total
         wait_for = first_timeout
@@ -829,29 +738,27 @@ class AccountWorker:
             try:
                 kind, msg = await asyncio.wait_for(self.inbox.get(), timeout=rem)
                 self.last_msg = msg
+                self._cache_nav_buttons(msg)
                 msgs.append((kind, msg))
-                if stop_on_confirm_or_fail:
-                    txt = msg.raw_text or ""
-                    if looks_like_fail(txt) or is_platforms_msg(msg) or find_confirm_button(extract_buttons(msg)):
-                        break
+                if stop_check and stop_check(msg):
+                    break
                 wait_for = quiet_after
             except asyncio.TimeoutError:
                 break
         return msgs
 
     async def warm_up(self, manager) -> bool:
-        self._busy_count += 1
+        self.begin_busy()
         try:
-            await self.ensure_connected()
             if not self.city_is_fresh():
                 self.city = random.choice(CITIES)
-                msg = await self.send_and_wait("/start", ("добро пожаловать", "приступить", "меню"), timeout=8.0)
-                await asyncio.sleep(random.uniform(0.4, 0.8))
-                start_btn = find_button_text(msg or self.last_msg, "приступить к заданию", "Приступить к заданию")
-                msg = await self.send_and_wait(start_btn, ("доступные платформы", "выбери платформу", "город"), timeout=8.0)
+                msg = await self.send_and_wait("/start", ("добро пожаловать", "приступить", "меню"), timeout=7.0)
+                await asyncio.sleep(random.uniform(0.25, 0.5))
+                start_btn = find_button_text(msg or self.last_msg, "приступить к заданию", self.start_btn_text)
+                msg = await self.send_and_wait(start_btn, ("доступные платформы", "выбери платформу", "город"), timeout=7.0)
                 if is_city_prompt(msg) or msg is None:
-                    await asyncio.sleep(random.uniform(0.4, 0.7))
-                    msg = await self.send_and_wait(self.city, ("доступные платформы", "выбери платформу"), timeout=8.0)
+                    await asyncio.sleep(random.uniform(0.25, 0.5))
+                    msg = await self.send_and_wait(self.city, ("доступные платформы", "выбери платформу"), timeout=7.0)
                 if is_platforms_msg(msg):
                     self.city_set_at = datetime.datetime.now(TZ).isoformat(timespec="seconds")
                     await manager.persist()
@@ -860,12 +767,12 @@ class AccountWorker:
                 write_log(f"[{self.label}] Прогрев без списка платформ (город: {self.city})")
                 return False
 
-            start_btn = find_button_text(self.last_msg, "приступить к заданию", "Приступить к заданию")
-            msg = await self.send_and_wait(start_btn, ("доступные платформы", "выбери платформу", "город"), timeout=8.0)
+            start_btn = find_button_text(self.last_msg, "приступить к заданию", self.start_btn_text)
+            msg = await self.send_and_wait(start_btn, ("доступные платформы", "выбери платформу", "город"), timeout=7.0)
             if is_city_prompt(msg):
                 self.city = random.choice(CITIES)
-                await asyncio.sleep(0.4)
-                msg = await self.send_and_wait(self.city, ("доступные платформы", "выбери платформу"), timeout=8.0)
+                await asyncio.sleep(0.25)
+                msg = await self.send_and_wait(self.city, ("доступные платформы", "выбери платформу"), timeout=7.0)
                 if is_platforms_msg(msg):
                     self.city_set_at = datetime.datetime.now(TZ).isoformat(timespec="seconds")
                     await manager.persist()
@@ -873,29 +780,33 @@ class AccountWorker:
             write_log(f"[{self.label}] Быстрый прогрев (свежий город {self.city}): {'ОК' if ok else 'нет списка'}")
             return ok
         finally:
-            self._busy_count = max(0, self._busy_count - 1)
+            self.end_busy(grace_sec=3.0)
 
-    async def refresh_platforms(self, manager):
-        back_btn = find_button_text(self.last_msg, "назад в меню", "Назад в меню")
+    async def refresh_platforms(self, manager, turbo: bool = True):
+        back_btn = find_button_text(self.last_msg, "назад в меню", self.back_btn_text)
+        menu_timeout = 2.5 if turbo else 4.0
+        plat_timeout = 3.2 if turbo else 5.0
+        gap_min, gap_max = TURBO_BETWEEN_CLICKS if turbo else SAFE_BETWEEN_CLICKS
+
         menu_msg = await self.send_and_wait(
             back_btn,
             ("возвращаем", "главное меню", "приступить", "используйте кнопки"),
-            timeout=4.0,
+            timeout=menu_timeout,
         )
-        await asyncio.sleep(random.uniform(0.25, 0.45))
+        await asyncio.sleep(random.uniform(gap_min, gap_max))
 
-        start_btn = find_button_text(menu_msg or self.last_msg, "приступить к заданию", "Приступить к заданию")
+        start_btn = find_button_text(menu_msg or self.last_msg, "приступить к заданию", self.start_btn_text)
         msg = await self.send_and_wait(
             start_btn,
             ("доступные платформы", "выбери платформу", "город"),
-            timeout=5.0,
+            timeout=plat_timeout,
         )
 
         if is_city_prompt(msg):
             self.city = self.city or random.choice(CITIES)
             write_log(f"[{self.label}] Повторный запрос города -> {self.city}")
-            await asyncio.sleep(0.35)
-            msg = await self.send_and_wait(self.city, ("доступные платформы", "выбери платформу"), timeout=6.0)
+            await asyncio.sleep(0.15 if turbo else 0.35)
+            msg = await self.send_and_wait(self.city, ("доступные платформы", "выбери платформу"), timeout=4.5)
             if is_platforms_msg(msg):
                 self.city_set_at = datetime.datetime.now(TZ).isoformat(timespec="seconds")
                 await manager.persist()
@@ -903,29 +814,37 @@ class AccountWorker:
         return msg if is_platforms_msg(msg) else None
 
     async def attempt_grab_zoon(self, manager, platforms_msg, btn_text: str, task_type: str, wave_label: str) -> bool:
-        write_log(f"[{self.label}] Нашёл '{btn_text}' ({task_type}) — забираю!")
+        t0 = time.monotonic()
+        write_log(f"[{self.label}] Нашёл '{btn_text}' ({task_type}) — МОЛНИЕНОСНО забираю!")
         self._drain_inbox()
         if not await self.click_or_send(platforms_msg, btn_text):
             return False
 
-        # Быстро выходим, как только появилась кнопка подтверждения или отказ — экономит ~1.2 сек в гонке!
+        # Шаг 1: выходим МГНОВЕННО, как только пришла кнопка "Начать это задание" или отказ
+        def stop_step1(m) -> bool:
+            txt = m.raw_text or ""
+            btns = extract_buttons(m)
+            return (
+                looks_like_fail(txt)
+                or is_platforms_msg(m)
+                or bool(find_confirm_button(btns))
+                or bool(find_exact_or_sub_button(btns, "далее"))
+            )
+
         step1_msgs = await self.collect_responses(
-            first_timeout=5.5,
-            quiet_after=0.6,
-            max_total=6.5,
-            stop_on_confirm_or_fail=True,
+            first_timeout=4.5, quiet_after=0.35, max_total=5.0, stop_check=stop_step1
         )
         if not step1_msgs:
             return False
 
         pre_text = "\n\n".join((m.raw_text or "").strip() for _, m in step1_msgs if (m.raw_text or "").strip())
-        write_log(f"[{self.label}] Шаг 1: {pre_text.replace(chr(10), ' | ')[:300]}")
+        write_log(f"[{self.label}] Шаг 1 (+{time.monotonic() - t0:.2f}с): {pre_text.replace(chr(10), ' | ')[:260]}")
         if looks_like_fail(pre_text) or is_platforms_msg(step1_msgs[-1][1]):
-            write_log(f"[{self.label}] Не удалось забрать на Шаге 1 (забрал другой / истекло) — продолжаю охоту.")
             return False
 
         gender = parse_gender(pre_text)
 
+        # Мгновенно жмём "Начать это задание" без искусственной паузы
         confirm_msg, confirm_btn = None, None
         for _, m in reversed(step1_msgs):
             cand = find_confirm_button(extract_buttons(m))
@@ -933,26 +852,36 @@ class AccountWorker:
                 confirm_msg, confirm_btn = m, cand
                 break
 
+        def stop_stage1(m) -> bool:
+            txt = m.raw_text or ""
+            low = txt.lower()
+            btns = extract_buttons(m)
+            return (
+                looks_like_fail(txt)
+                or is_platforms_msg(m)
+                or "этап 1" in low
+                or bool(find_exact_or_sub_button(btns, "далее"))
+            )
+
+        stage1_msgs = step1_msgs
         if confirm_btn and confirm_msg:
-            write_log(f"[{self.label}] Жму '{confirm_btn}'")
+            write_log(f"[{self.label}] Жму '{confirm_btn}' (+{time.monotonic() - t0:.2f}с)")
             self._drain_inbox()
             if not await self.click_or_send(confirm_msg, confirm_btn):
                 return False
-            stage1_msgs = await self.collect_responses(first_timeout=6.0, quiet_after=1.0, max_total=7.0)
+            stage1_msgs = await self.collect_responses(
+                first_timeout=5.0, quiet_after=0.4, max_total=5.5, stop_check=stop_stage1
+            )
             if not stage1_msgs:
                 return False
-        else:
-            if not looks_like_real_task(pre_text):
-                write_log(f"[{self.label}] Ответ без подтверждения и без карточки задания — пропуск.")
-                return False
-            stage1_msgs = step1_msgs
 
         stage1_text = "\n\n".join((m.raw_text or "").strip() for _, m in stage1_msgs if (m.raw_text or "").strip())
-        write_log(f"[{self.label}] Этап 1: {stage1_text.replace(chr(10), ' | ')[:300]}")
-        if looks_like_fail(stage1_text) or is_platforms_msg(stage1_msgs[-1][1]) or not looks_like_real_task(stage1_text):
-            write_log(f"[{self.label}] После подтверждения задание не выдано (успел другой) — продолжаю охоту.")
+        lock_sec = time.monotonic() - t0
+        write_log(f"[{self.label}] Этап 1 ЗАБРАН за {lock_sec:.2f}с: {stage1_text.replace(chr(10), ' | ')[:260]}")
+        if looks_like_fail(stage1_text) or is_platforms_msg(stage1_msgs[-1][1]):
             return False
 
+        # Слот уже закреплён за нами -> быстро дожимаем "Далее" для получения ТЗ (Этап 2)
         next_msg, next_btn = None, None
         for _, m in reversed(stage1_msgs):
             cand = find_exact_or_sub_button(extract_buttons(m), "далее")
@@ -960,19 +889,25 @@ class AccountWorker:
                 next_msg, next_btn = m, cand
                 break
 
+        def stop_stage2(m) -> bool:
+            low = (m.raw_text or "").lower()
+            return "скриншот" in low or "этап 2" in low or "перепиши отзыв" in low
+
         stage2_text = ""
         if next_btn and next_msg:
-            await asyncio.sleep(random.uniform(0.9, 1.5))
-            write_log(f"[{self.label}] Автоматически жму '{next_btn}'")
+            await asyncio.sleep(random.uniform(0.25, 0.50))
+            write_log(f"[{self.label}] Жму '{next_btn}'")
             self._drain_inbox()
             if await self.click_or_send(next_msg, next_btn):
-                stage2_msgs = await self.collect_responses(first_timeout=6.0, quiet_after=1.2, max_total=7.5)
+                stage2_msgs = await self.collect_responses(
+                    first_timeout=5.0, quiet_after=0.5, max_total=6.0, stop_check=stop_stage2
+                )
                 stage2_text = "\n\n".join((m.raw_text or "").strip() for _, m in stage2_msgs if (m.raw_text or "").strip())
-                write_log(f"[{self.label}] Этап 2: {stage2_text.replace(chr(10), ' | ')[:350]}")
+                write_log(f"[{self.label}] Этап 2: {stage2_text.replace(chr(10), ' | ')[:320]}")
 
-        ai_review, ai_error = "", ""
+        ai_review = ""
         if task_type == "zoon" and stage2_text:
-            ai_review, ai_error = await generate_review_gemini(gender, stage1_text, stage2_text)
+            ai_review = await generate_review_gemini(gender, stage1_text, stage2_text)
 
         self.in_queue = True
         self.last_grab_date = datetime.datetime.now(TZ).date().isoformat()
@@ -988,22 +923,32 @@ class AccountWorker:
             stage1_text=stage1_text,
             stage2_text=stage2_text,
             ai_review=ai_review,
-            ai_error=ai_error,
         )
         return True
 
-    async def hunt_in_wave(self, manager, wave_label: str, deadline_mono: float) -> bool:
+    async def hunt_in_wave(
+        self,
+        manager,
+        wave_label: str,
+        turbo_until_mono: float,
+        deadline_mono: float,
+        stagger_sec: float = 0.0,
+    ) -> bool:
         self.attempts_today += 1
-        self._busy_count += 1
+        self.begin_busy()
         polls = 0
         try:
+            if stagger_sec > 0:
+                await asyncio.sleep(stagger_sec)
+
             while time.monotonic() < deadline_mono:
                 if is_paused or time.monotonic() < self.flood_until:
-                    await asyncio.sleep(1.0)
+                    await asyncio.sleep(0.5)
                     continue
 
+                turbo = time.monotonic() < turbo_until_mono
                 polls += 1
-                msg = await self.refresh_platforms(manager)
+                msg = await self.refresh_platforms(manager, turbo=turbo)
                 if msg:
                     btns = extract_buttons(msg)
                     cand = find_eligible_zoon_button(btns, self.can_take_zoon_at(), self.can_take_zoon_ready_at())
@@ -1012,15 +957,16 @@ class AccountWorker:
                         ok = await self.attempt_grab_zoon(manager, msg, btn_text, task_type, wave_label)
                         if ok:
                             return True
-                        await asyncio.sleep(0.35)
+                        await asyncio.sleep(0.05 if turbo else 0.35)
                         continue
 
-                await asyncio.sleep(random.uniform(0.6, 1.05))
+                d_min, d_max = TURBO_POLL_DELAY if turbo else SAFE_POLL_DELAY
+                await asyncio.sleep(random.uniform(d_min, d_max))
 
             write_log(f"[{self.label}] Слот {wave_label}: Zoon не поймал (проверок: {polls})")
             return False
         finally:
-            self._busy_count = max(0, self._busy_count - 1)
+            self.end_busy(grace_sec=4.0)
 
 
 class WorkerManager:
@@ -1067,6 +1013,9 @@ class WorkerManager:
             "cooldown_zoon": None,
             "cooldown_zoon_ready": None,
             "last_grab_date": None,
+            "balance_rub": 0.0,
+            "balance_sc": 0,
+            "pending_reviews": [],
         }
         w = AccountWorker(cfg)
         await w.attach_client(client)
@@ -1163,6 +1112,51 @@ def build_plan_view(manager: WorkerManager, day_str: str) -> tuple[str, dict]:
     return text, {"inline_keyboard": kb_rows}
 
 
+def format_finance_report(manager: WorkerManager) -> str:
+    if not manager.workers:
+        return "Пока нет подключённых аккаунтов."
+
+    total_bal = 0.0
+    total_pending_cnt = 0
+    total_pending_rub = 0.0
+    total_pending_sc = 0
+    ready_withdraw = []
+
+    lines = ["💰 <b>Проверка и балансы аккаунтов</b>\n"]
+    for w in manager.workers:
+        p_cnt = len(w.pending_reviews)
+        p_rub = sum(float(r.get("rub", 25.0)) for r in w.pending_reviews)
+        p_sc = sum(int(r.get("sc", 0)) for r in w.pending_reviews)
+        total_bal += w.balance_rub
+        total_pending_cnt += p_cnt
+        total_pending_rub += p_rub
+        total_pending_sc += p_sc
+
+        withdraw_mark = ""
+        if w.balance_rub >= WITHDRAW_MIN_RUB:
+            ready_withdraw.append(w.label)
+            withdraw_mark = " 💸 <b>МОЖНО ВЫВОДИТЬ!</b>"
+        elif w.balance_rub + p_rub >= WITHDRAW_MIN_RUB:
+            withdraw_mark = " (после проверки хватит на вывод)"
+
+        lines.append(
+            f"• <b>{html.escape(w.label)}</b> ({html.escape(w.tg_name)}): "
+            f"баланс <b>{w.balance_rub:.0f} ₽</b> | на проверке: <b>{p_cnt}</b> (+{p_rub:.0f} ₽){withdraw_mark}"
+        )
+
+    lines.insert(1, (
+        f"⏳ На проверке всего: <b>{total_pending_cnt}</b> отз. → ожидается <b>+{total_pending_rub:.0f} ₽</b> (+{total_pending_sc} SC)\n"
+        f"💵 Известный баланс: <b>{total_bal:.0f} ₽</b>\n"
+        f"💸 Готовы к выводу (≥{WITHDRAW_MIN_RUB:.0f} ₽): <b>{len(ready_withdraw)}</b>"
+        + (f" ({', '.join(ready_withdraw)})" if ready_withdraw else "")
+        + "\n"
+    ))
+    lines.append(
+        "\n<i>Фоновый перехват уведомлений от @jobseo_bot уже включён: как только придёт сообщение о зачислении/отказе, бот перешлёт его сюда — и мы подключим автоучёт балансов.</i>"
+    )
+    return "\n".join(lines)
+
+
 def format_task_card(task: TaskItem) -> str:
     deadline_str = (task.grabbed_at + datetime.timedelta(minutes=58)).strftime("%H:%M")
     remaining = len(task_queue) + 1
@@ -1186,8 +1180,8 @@ def format_task_card(task: TaskItem) -> str:
         if task.ai_review:
             lines.append("<b>✍️ Готовый отзыв (нажми, чтобы скопировать):</b>")
             lines.append(f"<code>{e(task.ai_review)}</code>")
-        elif task.ai_error:
-            lines.append(f"<i>⚠️ Gemini ошибка: {e(task.ai_error)} — нажми «🔄 Другой текст».</i>")
+        elif not GEMINI_API_KEY:
+            lines.append("<i>⚠️ GEMINI_API_KEY не задан — напиши отзыв по пунктам выше.</i>")
         else:
             lines.append("<i>⚠️ Gemini не вернул текст — нажми «🔄 Другой текст».</i>")
 
@@ -1215,7 +1209,6 @@ async def enqueue_task(
     stage1_text: str,
     stage2_text: str,
     ai_review: str,
-    ai_error: str = "",
 ):
     global active_task, task_counter
     should_show = False
@@ -1233,7 +1226,6 @@ async def enqueue_task(
             stage1_text=stage1_text,
             stage2_text=stage2_text,
             ai_review=ai_review,
-            ai_error=ai_error,
         )
         if active_task is None:
             active_task = item
@@ -1285,20 +1277,27 @@ async def run_wave_slot(manager: WorkerManager, day_str: str, slot: str, planned
 
     wave_dt = slot_datetime(day_str, slot)
     hunt_start_dt = wave_dt - datetime.timedelta(seconds=PRE_START_SEC)
+    turbo_end_dt = wave_dt + datetime.timedelta(seconds=TURBO_UNTIL_SEC)
     hunt_end_dt = wave_dt + datetime.timedelta(seconds=HUNT_DURATION_SEC)
 
     while True:
         diff = (hunt_start_dt - datetime.datetime.now(TZ)).total_seconds()
         if diff <= 0:
             break
-        await asyncio.sleep(min(diff, 2.0))
+        await asyncio.sleep(min(diff - 0.04, 1.0) if diff > 0.08 else diff)
 
-    write_log(f"Слот {slot}: СТАРТ охоты ({names})")
-    deadline_mono = time.monotonic() + max(5.0, (hunt_end_dt - datetime.datetime.now(TZ)).total_seconds())
-    results = await asyncio.gather(
-        *(w.hunt_in_wave(manager, slot, deadline_mono) for w in selected),
-        return_exceptions=True,
-    )
+    write_log(f"Слот {slot}: СТАРТ ТУРБО-ОХОТЫ ({names})")
+    now_mono = time.monotonic()
+    now_dt = datetime.datetime.now(TZ)
+    turbo_until_mono = now_mono + max(0.0, (turbo_end_dt - now_dt).total_seconds())
+    deadline_mono = now_mono + max(5.0, (hunt_end_dt - now_dt).total_seconds())
+
+    # Микро-сдвиг по 0.05с (до 0.35с) между аккаунтами создаёт плотную сетку опроса без одновременного удара
+    tasks = [
+        w.hunt_in_wave(manager, slot, turbo_until_mono, deadline_mono, stagger_sec=min(i * 0.05, 0.35))
+        for i, w in enumerate(selected)
+    ]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
     ok_cnt = sum(1 for r in results if r is True)
     write_log(f"Слот {slot} завершён: поймано {ok_cnt} из {len(selected)}")
     if ok_cnt == 0:
@@ -1308,11 +1307,11 @@ async def run_wave_slot(manager: WorkerManager, day_str: str, slot: str, planned
 async def scheduler_loop(manager: WorkerManager):
     ai_state = f"подключён ({GEMINI_MODEL})" if GEMINI_API_KEY else "НЕ подключён"
     await notify_admin(
-        f"🚀 Конвейер Zoon запущен ({TZ.key}).\n"
+        f"⚡ Конвейер Zoon (ТУРБО) запущен ({TZ.key}).\n"
         f"База хранится в: {DATA_DIR}\n"
         f"ИИ Gemini: {ai_state}\n"
         f"Аккаунтов: {len(manager.workers)}\n\n"
-        f"Нажми «📅 План» для настройки расписания или /testai для проверки ИИ.",
+        f"Нажми «📅 План», чтобы выбрать время и нужное число аккаунтов.",
         reply_markup=main_keyboard(),
     )
 
@@ -1346,7 +1345,7 @@ async def scheduler_loop(manager: WorkerManager):
                     executed_slots.add(key)
                     asyncio.create_task(run_wave_slot(manager, today_str, slot, planned_count))
 
-        await asyncio.sleep(5)
+        await asyncio.sleep(3)
 
 
 async def handle_admin_photo(manager: WorkerManager, file_id: str):
@@ -1365,10 +1364,18 @@ async def handle_admin_photo(manager: WorkerManager, file_id: str):
     if accepted:
         task.worker.set_cooldown(task.task_type)
         task.worker.in_queue = False
+        sc_val = 20 if task.task_type == "zoon_ready" else 100
+        task.worker.pending_reviews.append({
+            "submitted_at": datetime.datetime.now(TZ).isoformat(timespec="seconds"),
+            "type": task.task_type,
+            "rub": 25.0,
+            "sc": sc_val,
+            "company": parse_company_name(task.stage1_text),
+        })
         await manager.persist()
         await notify_admin(
             f"✅ СДАНО! ({task.worker.label} — {task.platform_btn})\n"
-            f"Кулдаун {COOLDOWN_HOURS}ч записан.\n\n"
+            f"Добавлено на проверку (+25 ₽ / +{sc_val} SC), кулдаун {COOLDOWN_HOURS}ч записан.\n\n"
             f"Ответ @jobseo_bot:\n{reply_text[:800]}"
         )
         await advance_queue()
@@ -1376,8 +1383,7 @@ async def handle_admin_photo(manager: WorkerManager, file_id: str):
         await notify_admin(
             f"⚠️ Скриншот отправлен от {task.worker.label}, но явного подтверждения приёмки нет.\n\n"
             f"Ответ @jobseo_bot:\n{reply_text[:1000]}\n\n"
-            f"Если в самом @jobseo_bot отзыв принят — жми кнопку ниже, чтобы засчитать и перейти к следующему:",
-            reply_markup=manual_confirm_keyboard(task),
+            f"Можешь отправить другой скриншот или нажать «❌ Снять задачу» под карточкой."
         )
 
 
@@ -1443,7 +1449,7 @@ async def handle_callback(manager: WorkerManager, cb_id: str, message_id: int | 
             await answer_callback(cb_id, "Не задан GEMINI_API_KEY!")
             return
         await answer_callback(cb_id, "Пишу другой вариант...")
-        new_text, err = await generate_review_gemini(
+        new_text = await generate_review_gemini(
             active_task.gender,
             active_task.stage1_text,
             active_task.stage2_text,
@@ -1451,21 +1457,9 @@ async def handle_callback(manager: WorkerManager, cb_id: str, message_id: int | 
         )
         if new_text:
             active_task.ai_review = new_text
-            active_task.ai_error = ""
             await show_active_task()
         else:
-            active_task.ai_error = err
-            await notify_admin(f"❌ Не удалось сгенерировать текст через Gemini.\nПричина: {err}")
-        return
-
-    if action == "markdone":
-        await answer_callback(cb_id, "Засчитано!")
-        active_task.worker.set_cooldown(active_task.task_type)
-        active_task.worker.in_queue = False
-        await manager.persist()
-        write_log(f"[{active_task.worker.label}] Задача #{active_task.task_id} засчитана вручную (КД {COOLDOWN_HOURS}ч).")
-        await notify_admin(f"✅ {active_task.worker.label} засчитан вручную, кулдаун {COOLDOWN_HOURS}ч записан.")
-        await advance_queue()
+            await notify_admin("❌ Не удалось сгенерировать новый вариант через Gemini.")
         return
 
     if action == "skip":
@@ -1578,35 +1572,6 @@ async def handle_admin_message(manager: WorkerManager, text: str):
             )
             return
 
-    if text == "/testai":
-        await notify_admin("🧪 Проверяю Gemini API...")
-        rev, err = await generate_review_gemini(
-            "Мужской",
-            "Название: Автосервис Профи\nАдрес: Пермь",
-            "О ЧЕМ ПИСАТЬ ОТЗЫВ:\nБыстрый ремонт\nВежливые мастера\nЧестные цены",
-        )
-        if rev:
-            await notify_admin(f"✅ Gemini работает отлично!\n\nПример отзыва:\n{rev}", reply_markup=main_keyboard())
-        else:
-            await notify_admin(f"❌ Ошибка Gemini:\n{err}", reply_markup=main_keyboard())
-        return
-
-    if text.startswith("/setcd"):
-        parts = text.split()
-        if len(parts) < 2 or not parts[1].isdigit():
-            await notify_admin("Использование: /setcd 4 (для обычного Zoon) или /setcd 4 ready (для Готовых).")
-            return
-        acc_id = int(parts[1])
-        t_type = "zoon_ready" if (len(parts) >= 3 and "ready" in parts[2].lower()) else "zoon"
-        found = next((w for w in manager.workers if w.id == acc_id), None)
-        if not found:
-            await notify_admin(f"Аккаунт {acc_id} не найден.")
-            return
-        found.set_cooldown(t_type)
-        await manager.persist()
-        await notify_admin(f"✅ Для {found.label} выставлен кулдаун {COOLDOWN_HOURS}ч ({t_type}).", reply_markup=main_keyboard())
-        return
-
     if text in ("📅 План", "/plan"):
         day_str = default_plan_day_str()
         txt, kb = build_plan_view(manager, day_str)
@@ -1617,6 +1582,10 @@ async def handle_admin_message(manager: WorkerManager, text: str):
         tomorrow_str = (datetime.datetime.now(TZ).date() + datetime.timedelta(days=1)).isoformat()
         txt, kb = build_plan_view(manager, tomorrow_str)
         await notify_admin(txt, reply_markup=kb, parse_mode="HTML")
+        return
+
+    if text in ("💰 Проверка и балансы", "/finance"):
+        await notify_admin(format_finance_report(manager), reply_markup=main_keyboard(), parse_mode="HTML")
         return
 
     if text in ("➕ Добавить аккаунт", "/add"):
@@ -1636,7 +1605,8 @@ async def handle_admin_message(manager: WorkerManager, text: str):
         for w in manager.workers:
             q_tag = " [в очереди]" if w.in_queue else ""
             auth = "" if w.authorized else " [не авт.]"
-            lines.append(f"• {w.label}: {w.tg_name}{auth}{q_tag}\n   {w.cd_summary()}")
+            pend = f" | проверка: {len(w.pending_reviews)}" if w.pending_reviews else ""
+            lines.append(f"• {w.label}: {w.tg_name}{auth}{q_tag}{pend}\n   {w.cd_summary()}")
         await notify_admin("\n".join(lines), reply_markup=main_keyboard())
         return
 
@@ -1663,10 +1633,11 @@ async def handle_admin_message(manager: WorkerManager, text: str):
         plan_today = get_day_plan(today_str)
         plan_tom = get_day_plan(tomorrow_str)
         q_total = len(task_queue) + (1 if active_task else 0)
+        p_total = sum(len(w.pending_reviews) for w in manager.workers)
         await notify_admin(
             f"Сейчас (Пермь): {now.strftime('%d.%m.%Y %H:%M:%S')}\n"
             f"Пауза: {'да' if is_paused else 'нет'} | ИИ: {'вкл' if GEMINI_API_KEY else 'выкл'}\n"
-            f"Аккаунтов: {len(manager.workers)}\n"
+            f"Аккаунтов: {len(manager.workers)} | На проверке: {p_total} отз. (+{p_total * 25} ₽)\n"
             f"Сегодня свободно: {free_today} | План: " + ", ".join(f"{k}:{v}" for k, v in plan_today.items()) + "\n"
             f"Завтра свободно: {free_tomorrow} | План: " + ", ".join(f"{k}:{v}" for k, v in plan_tom.items()) + "\n"
             f"В очереди на скриншот сейчас: {q_total}",
