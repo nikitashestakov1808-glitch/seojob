@@ -57,10 +57,10 @@ COOLDOWN_HOURS = get_int_env("COOLDOWN_HOURS", 48)
 WITHDRAW_MIN_RUB = 150.0
 
 # Задержки (сек)
-TURBO_BETWEEN_CLICKS = (0.06, 0.13)   # Между "Назад в меню" и "Приступить" в турбо
-TURBO_POLL_DELAY = (0.18, 0.30)       # Пауза между обновлениями в турбо
-SAFE_BETWEEN_CLICKS = (0.20, 0.35)    # После XX:00:28 (защита от FloodWait)
-SAFE_POLL_DELAY = (0.55, 0.90)        # После XX:00:28 (защита от FloodWait)
+TURBO_BETWEEN_CLICKS = (0.06, 0.13)
+TURBO_POLL_DELAY = (0.18, 0.30)
+SAFE_BETWEEN_CLICKS = (0.20, 0.35)
+SAFE_POLL_DELAY = (0.55, 0.90)
 
 CITIES = [
     "Пермь", "Москва", "Санкт-Петербург", "Казань", "Екатеринбург",
@@ -128,6 +128,7 @@ queue_lock = asyncio.Lock()
 
 schedule_data: dict[str, dict[str, int]] = {}
 executed_slots: set[tuple[str, str]] = set()
+last_gemini_status: str = ""
 
 
 @dataclass
@@ -265,7 +266,8 @@ def main_keyboard() -> dict:
             [{"text": "📅 План"}, {"text": "🌙 Свободные на завтра"}],
             [{"text": "📋 Текущее задание"}, {"text": "💰 Проверка и балансы"}],
             [{"text": "➕ Добавить аккаунт"}, {"text": "👥 Аккаунты"}],
-            [{"text": "ℹ️ Статус"}, {"text": "📄 Лог"}, {"text": pause_btn}],
+            [{"text": "🧪 Тест ИИ"}, {"text": "ℹ️ Статус"}],
+            [{"text": "📄 Лог"}, {"text": pause_btn}],
         ],
         "resize_keyboard": True,
     }
@@ -367,7 +369,9 @@ async def download_tg_file(file_id: str) -> bytes | None:
 
 
 async def generate_review_gemini(gender: str, stage1_text: str, stage2_text: str, extra_hint: str = "") -> str:
+    global last_gemini_status
     if not GEMINI_API_KEY:
+        last_gemini_status = "Переменная GEMINI_API_KEY не задана."
         return ""
 
     prompt = (
@@ -396,6 +400,7 @@ async def generate_review_gemini(gender: str, stage1_text: str, stage2_text: str
             seen.add(m)
             models.append(m)
 
+    errors = []
     async with aiohttp.ClientSession() as session:
         for model in models:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
@@ -403,18 +408,26 @@ async def generate_review_gemini(gender: str, stage1_text: str, stage2_text: str
                 async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=25)) as resp:
                     if resp.status != 200:
                         err_txt = await resp.text()
-                        write_log(f"Gemini ({model}) HTTP {resp.status}: {err_txt[:180]}")
+                        short_err = f"{model}: HTTP {resp.status} — {err_txt[:180]}"
+                        errors.append(short_err)
+                        write_log(f"Gemini {short_err}")
                         continue
                     data = await resp.json()
                     cands = data.get("candidates") or []
                     if not cands:
+                        errors.append(f"{model}: пустой ответ")
                         continue
                     parts = ((cands[0].get("content") or {}).get("parts")) or []
                     text = "".join(p.get("text", "") for p in parts).strip().strip("«»\"'` ")
                     if text:
+                        last_gemini_status = f"OK ({model})"
                         return text
             except Exception as e:
-                write_log(f"Ошибка Gemini ({model}): {e}")
+                short_err = f"{model}: {e}"
+                errors.append(short_err)
+                write_log(f"Ошибка Gemini {short_err}")
+
+    last_gemini_status = " | ".join(errors) if errors else "Неизвестная ошибка Gemini"
     return ""
 
 
@@ -571,11 +584,23 @@ class AccountWorker:
         self.last_grab_date = now.date().isoformat()
         if task_type == "zoon_ready":
             self.cooldown_zoon_ready = until
+        elif task_type == "both":
+            self.cooldown_zoon = until
+            self.cooldown_zoon_ready = until
+        elif task_type == "day":
+            pass
         else:
             self.cooldown_zoon = until
 
+    def clear_manual_busy(self):
+        self.cooldown_zoon = None
+        self.cooldown_zoon_ready = None
+        self.last_grab_date = None
+        self.in_queue = False
+
     def cd_summary(self, ref_dt: datetime.datetime | None = None) -> str:
         ref = ref_dt or datetime.datetime.now(TZ)
+        today_str = ref.date().isoformat()
         parts = []
         for name, iso_val in (("Zoon", self.cooldown_zoon), ("Готовые", self.cooldown_zoon_ready)):
             if not iso_val:
@@ -586,6 +611,8 @@ class AccountWorker:
                 parts.append(f"{name}: ✅" if ref >= dt else f"{name}: ⏳ до {dt.strftime('%d.%m %H:%M')}")
             except Exception:
                 parts.append(f"{name}: ✅")
+        if self.last_grab_date == today_str:
+            parts.append("сегодня: 🔒 занят")
         return " | ".join(parts)
 
     def city_is_fresh(self) -> bool:
@@ -727,7 +754,6 @@ class AccountWorker:
         max_total: float = 6.0,
         stop_check=None,
     ):
-        """Собирает ответы бота и мгновенно выходит, как только сработал stop_check (0 мс лишнего ожидания)."""
         msgs = []
         end_total = time.monotonic() + max_total
         wait_for = first_timeout
@@ -820,7 +846,6 @@ class AccountWorker:
         if not await self.click_or_send(platforms_msg, btn_text):
             return False
 
-        # Шаг 1: выходим МГНОВЕННО, как только пришла кнопка "Начать это задание" или отказ
         def stop_step1(m) -> bool:
             txt = m.raw_text or ""
             btns = extract_buttons(m)
@@ -844,7 +869,6 @@ class AccountWorker:
 
         gender = parse_gender(pre_text)
 
-        # Мгновенно жмём "Начать это задание" без искусственной паузы
         confirm_msg, confirm_btn = None, None
         for _, m in reversed(step1_msgs):
             cand = find_confirm_button(extract_buttons(m))
@@ -881,7 +905,6 @@ class AccountWorker:
         if looks_like_fail(stage1_text) or is_platforms_msg(stage1_msgs[-1][1]):
             return False
 
-        # Слот уже закреплён за нами -> быстро дожимаем "Далее" для получения ТЗ (Этап 2)
         next_msg, next_btn = None, None
         for _, m in reversed(stage1_msgs):
             cand = find_exact_or_sub_button(extract_buttons(m), "далее")
@@ -997,6 +1020,12 @@ class WorkerManager:
     async def persist(self):
         await save_json_file(ACCOUNTS_FILE, [w.to_dict() for w in self.workers], accounts_lock)
 
+    def get_by_id(self, acc_id: int) -> AccountWorker | None:
+        for w in self.workers:
+            if w.id == acc_id:
+                return w
+        return None
+
     def next_account_id(self) -> int:
         return max((w.id for w in self.workers), default=0) + 1
 
@@ -1042,6 +1071,64 @@ class WorkerManager:
         ]
         eligible.sort(key=lambda w: (w.attempts_today, w.id))
         return eligible[:count]
+
+
+def build_accounts_view(manager: WorkerManager) -> tuple[str, dict | None]:
+    if not manager.workers:
+        return "Пока нет подключённых аккаунтов.", None
+
+    lines = [f"👥 <b>Подключённые аккаунты ({len(manager.workers)}):</b>\n"]
+    kb_rows = []
+    row = []
+    for w in manager.workers:
+        q_tag = " [в очереди]" if w.in_queue else ""
+        auth = "" if w.authorized else " [не авт.]"
+        pend = f" | проверка: {len(w.pending_reviews)}" if w.pending_reviews else ""
+        lines.append(
+            f"• <b>{html.escape(w.label)}</b>: {html.escape(w.tg_name)}{auth}{q_tag}{pend}\n"
+            f"   {w.cd_summary()}"
+        )
+        if len(kb_rows) < 12:
+            short_name = (w.tg_name.split(" ")[0] if w.tg_name else "")[:10]
+            btn_title = f"⚙️ {w.label}" + (f" ({short_name})" if short_name else "")
+            row.append({"text": btn_title, "callback_data": f"acc_menu:{w.id}"})
+            if len(row) == 2:
+                kb_rows.append(row)
+                row = []
+    if row:
+        kb_rows.append(row)
+
+    lines.append(
+        "\n<i>Нажми на аккаунт ниже, чтобы пометить его занятым или освободить.\n"
+        "Командами: <code>/used 1</code> (занят на 48ч) или <code>/free 1</code> (свободен).</i>"
+    )
+    return "\n".join(lines), {"inline_keyboard": kb_rows}
+
+
+def build_single_account_view(w: AccountWorker) -> tuple[str, dict]:
+    today_str = datetime.datetime.now(TZ).date().isoformat()
+    tomorrow_str = (datetime.datetime.now(TZ).date() + datetime.timedelta(days=1)).isoformat()
+    text = (
+        f"⚙️ <b>Управление: {html.escape(w.label)}</b>\n"
+        f"Имя: {html.escape(w.tg_name)} ({html.escape(w.phone)})\n"
+        f"Статус: {w.cd_summary()}\n"
+        f"Доступен сегодня: {'✅ да' if w.is_free_for_date(today_str) else '🔒 нет'}\n"
+        f"Доступен завтра: {'✅ да' if w.is_free_for_date(tomorrow_str) else '🔒 нет'}\n\n"
+        f"<i>Выбери статус для этого аккаунта:</i>"
+    )
+    kb = {
+        "inline_keyboard": [
+            [{"text": "⛔ Занят полностью (48ч)", "callback_data": f"acc_set:{w.id}:both"}],
+            [
+                {"text": "🔴 Zoon (48ч)", "callback_data": f"acc_set:{w.id}:zoon"},
+                {"text": "🟠 Готовые (48ч)", "callback_data": f"acc_set:{w.id}:ready"},
+            ],
+            [{"text": "📅 Пропустить только сегодня", "callback_data": f"acc_set:{w.id}:day"}],
+            [{"text": "✅ Сделать свободным", "callback_data": f"acc_set:{w.id}:free"}],
+            [{"text": "⬅️ Назад к списку", "callback_data": "acc_list"}],
+        ]
+    }
+    return text, kb
 
 
 def build_plan_view(manager: WorkerManager, day_str: str) -> tuple[str, dict]:
@@ -1183,7 +1270,7 @@ def format_task_card(task: TaskItem) -> str:
         elif not GEMINI_API_KEY:
             lines.append("<i>⚠️ GEMINI_API_KEY не задан — напиши отзыв по пунктам выше.</i>")
         else:
-            lines.append("<i>⚠️ Gemini не вернул текст — нажми «🔄 Другой текст».</i>")
+            lines.append(f"<i>⚠️ Gemini не вернул текст ({e(last_gemini_status[:120])}) — нажми «🔄 Другой текст».</i>")
 
     lines.extend([
         "",
@@ -1197,6 +1284,45 @@ async def show_active_task():
         await notify_admin("Очередь заданий пуста.", reply_markup=main_keyboard())
         return
     await notify_admin(format_task_card(active_task), reply_markup=task_inline_keyboard(active_task), parse_mode="HTML")
+
+
+async def run_gemini_test():
+    if not GEMINI_API_KEY:
+        await notify_admin(
+            "❌ <b>GEMINI_API_KEY не задан</b> в переменных BotHost.\n"
+            "Добавь ключ во вкладке «Переменные» и перезапусти бота.",
+            reply_markup=main_keyboard(),
+            parse_mode="HTML",
+        )
+        return
+
+    await notify_admin("🧪 Проверяю Gemini API — генерирую тестовый отзыв...")
+    t0 = time.monotonic()
+    sample_stage1 = "Название: Автосалон Автоmarket\nАдрес: Екатеринбург\nРейтинг: 4.9"
+    sample_stage2 = (
+        "О ЧЕМ ПИСАТЬ ОТЗЫВ:\n"
+        "Большой выбор новых и б/у автомобилей\n"
+        "Выгодный автокредит и подарки к покупке\n"
+        "Внимательные менеджеры помогают с выбором"
+    )
+    text = await generate_review_gemini("Мужской", sample_stage1, sample_stage2)
+    elapsed = time.monotonic() - t0
+
+    if text:
+        await notify_admin(
+            f"✅ <b>Gemini работает!</b> ({html.escape(last_gemini_status)}, ответ за {elapsed:.2f} с)\n\n"
+            f"<b>Пример сгенерированного отзыва:</b>\n"
+            f"<code>{html.escape(text)}</code>",
+            reply_markup=main_keyboard(),
+            parse_mode="HTML",
+        )
+    else:
+        await notify_admin(
+            f"❌ <b>Gemini не ответил</b> ({elapsed:.2f} с).\n\n"
+            f"Причина:\n<code>{html.escape(last_gemini_status[:800])}</code>",
+            reply_markup=main_keyboard(),
+            parse_mode="HTML",
+        )
 
 
 async def enqueue_task(
@@ -1292,7 +1418,6 @@ async def run_wave_slot(manager: WorkerManager, day_str: str, slot: str, planned
     turbo_until_mono = now_mono + max(0.0, (turbo_end_dt - now_dt).total_seconds())
     deadline_mono = now_mono + max(5.0, (hunt_end_dt - now_dt).total_seconds())
 
-    # Микро-сдвиг по 0.05с (до 0.35с) между аккаунтами создаёт плотную сетку опроса без одновременного удара
     tasks = [
         w.hunt_in_wave(manager, slot, turbo_until_mono, deadline_mono, stagger_sec=min(i * 0.05, 0.35))
         for i, w in enumerate(selected)
@@ -1311,7 +1436,7 @@ async def scheduler_loop(manager: WorkerManager):
         f"База хранится в: {DATA_DIR}\n"
         f"ИИ Gemini: {ai_state}\n"
         f"Аккаунтов: {len(manager.workers)}\n\n"
-        f"Нажми «📅 План», чтобы выбрать время и нужное число аккаунтов.",
+        f"Нажми «🧪 Тест ИИ» для проверки Gemini или «📅 План» для настройки времени.",
         reply_markup=main_keyboard(),
     )
 
@@ -1390,6 +1515,63 @@ async def handle_admin_photo(manager: WorkerManager, file_id: str):
 async def handle_callback(manager: WorkerManager, cb_id: str, message_id: int | None, data: str):
     global active_task
 
+    if data == "acc_list":
+        await answer_callback(cb_id)
+        txt, kb = build_accounts_view(manager)
+        if message_id:
+            await edit_admin_message(message_id, txt, reply_markup=kb, parse_mode="HTML")
+        return
+
+    if data.startswith("acc_menu:"):
+        acc_id = int(data.split(":", 1)[1])
+        w = manager.get_by_id(acc_id)
+        if not w:
+            await answer_callback(cb_id, "Аккаунт не найден")
+            return
+        await answer_callback(cb_id)
+        txt, kb = build_single_account_view(w)
+        if message_id:
+            await edit_admin_message(message_id, txt, reply_markup=kb, parse_mode="HTML")
+        return
+
+    if data.startswith("acc_set:"):
+        parts = data.split(":")
+        if len(parts) == 3:
+            acc_id = int(parts[1])
+            mode = parts[2]
+            w = manager.get_by_id(acc_id)
+            if not w:
+                await answer_callback(cb_id, "Аккаунт не найден")
+                return
+            if mode == "free":
+                w.clear_manual_busy()
+                note = f"{w.label} снова свободен ✅"
+            elif mode == "both":
+                w.set_cooldown("both")
+                w.in_queue = False
+                note = f"{w.label}: занят полностью на {COOLDOWN_HOURS}ч ⛔"
+            elif mode == "zoon":
+                w.set_cooldown("zoon")
+                w.in_queue = False
+                note = f"{w.label}: Zoon занят на {COOLDOWN_HOURS}ч 🔴"
+            elif mode == "ready":
+                w.set_cooldown("zoon_ready")
+                w.in_queue = False
+                note = f"{w.label}: Готовые заняты на {COOLDOWN_HOURS}ч 🟠"
+            elif mode == "day":
+                w.set_cooldown("day")
+                w.in_queue = False
+                note = f"{w.label}: пропущен на сегодня 📅"
+            else:
+                note = "Готово"
+            await manager.persist()
+            write_log(f"[Ручной статус] {note}")
+            await answer_callback(cb_id, note)
+            txt, kb = build_single_account_view(w)
+            if message_id:
+                await edit_admin_message(message_id, txt, reply_markup=kb, parse_mode="HTML")
+            return
+
     if data.startswith("plan:"):
         parts = data.split(":")
         if len(parts) == 5:
@@ -1459,7 +1641,7 @@ async def handle_callback(manager: WorkerManager, cb_id: str, message_id: int | 
             active_task.ai_review = new_text
             await show_active_task()
         else:
-            await notify_admin("❌ Не удалось сгенерировать новый вариант через Gemini.")
+            await notify_admin(f"❌ Не удалось сгенерировать вариант через Gemini ({last_gemini_status[:180]}).")
         return
 
     if action == "skip":
@@ -1572,6 +1754,51 @@ async def handle_admin_message(manager: WorkerManager, text: str):
             )
             return
 
+    if text in ("🧪 Тест ИИ", "/testai"):
+        await run_gemini_test()
+        return
+
+    if text.startswith("/used"):
+        parts = text.split()
+        if len(parts) < 2 or not parts[1].isdigit():
+            await notify_admin(
+                "Использование:\n"
+                "• <code>/used 1</code> — Акк 1 занят полностью (48ч)\n"
+                "• <code>/used 1 zoon</code> — занят только Zoon (48ч)\n"
+                "• <code>/used 1 ready</code> — заняты только Готовые (48ч)\n"
+                "• <code>/used 1 day</code> — пропустить только сегодня",
+                reply_markup=main_keyboard(),
+                parse_mode="HTML",
+            )
+            return
+        acc_id = int(parts[1])
+        mode = parts[2].lower() if len(parts) > 2 else "both"
+        w = manager.get_by_id(acc_id)
+        if not w:
+            await notify_admin(f"Акк {acc_id} не найден.", reply_markup=main_keyboard())
+            return
+        map_mode = {"zoon": "zoon", "ready": "zoon_ready", "day": "day", "both": "both"}
+        w.set_cooldown(map_mode.get(mode, "both"))
+        w.in_queue = False
+        await manager.persist()
+        await notify_admin(f"🔒 {w.label} ({w.tg_name}) помечен как занятый.\n{w.cd_summary()}", reply_markup=main_keyboard())
+        return
+
+    if text.startswith("/free"):
+        parts = text.split()
+        if len(parts) < 2 or not parts[1].isdigit():
+            await notify_admin("Использование: <code>/free 1</code> — сделать Акк 1 свободным.", reply_markup=main_keyboard(), parse_mode="HTML")
+            return
+        acc_id = int(parts[1])
+        w = manager.get_by_id(acc_id)
+        if not w:
+            await notify_admin(f"Акк {acc_id} не найден.", reply_markup=main_keyboard())
+            return
+        w.clear_manual_busy()
+        await manager.persist()
+        await notify_admin(f"✅ {w.label} ({w.tg_name}) снова свободен.\n{w.cd_summary()}", reply_markup=main_keyboard())
+        return
+
     if text in ("📅 План", "/plan"):
         day_str = default_plan_day_str()
         txt, kb = build_plan_view(manager, day_str)
@@ -1598,24 +1825,13 @@ async def handle_admin_message(manager: WorkerManager, text: str):
         return
 
     if text in ("👥 Аккаунты", "/accounts"):
-        if not manager.workers:
-            await notify_admin("Пока нет подключённых аккаунтов.", reply_markup=main_keyboard())
-            return
-        lines = [f"Подключённые аккаунты ({len(manager.workers)}):"]
-        for w in manager.workers:
-            q_tag = " [в очереди]" if w.in_queue else ""
-            auth = "" if w.authorized else " [не авт.]"
-            pend = f" | проверка: {len(w.pending_reviews)}" if w.pending_reviews else ""
-            lines.append(f"• {w.label}: {w.tg_name}{auth}{q_tag}{pend}\n   {w.cd_summary()}")
-        await notify_admin("\n".join(lines), reply_markup=main_keyboard())
+        txt, kb = build_accounts_view(manager)
+        await notify_admin(txt, reply_markup=kb or main_keyboard(), parse_mode="HTML")
         return
 
     if text == "/clearcd":
         for w in manager.workers:
-            w.cooldown_zoon = None
-            w.cooldown_zoon_ready = None
-            w.last_grab_date = None
-            w.in_queue = False
+            w.clear_manual_busy()
         await manager.persist()
         await notify_admin("🔄 Все кулдауны и дневные отметки сброшены.", reply_markup=main_keyboard())
         return
